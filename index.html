@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>老年人出行安全监控后台（V9）</title>
+    <!-- 引入Vue和Element Plus（无需本地安装） -->
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/element-plus/dist/index.css">
+    <script src="https://unpkg.com/element-plus"></script>
+    <!-- 引入高德地图（需替换为你的密钥） -->
+    <script type="text/javascript" src="https://webapi.amap.com/maps?v=2.0&key=你的高德地图密钥"></script>
+    <style>
+        body { margin: 0; padding: 0; height: 100vh; }
+        .container { display: flex; flex-direction: column; height: 100%; }
+        .header { background: #409EFF; color: white; padding: 0 20px; height: 60px; display: flex; align-items: center; justify-content: space-between; }
+        .content { display: flex; flex: 1; overflow: hidden; }
+        .map-box { flex: 7; height: 100%; border-right: 1px solid #eee; }
+        .info-box { flex: 3; padding: 20px; overflow-y: auto; }
+        .card { margin-bottom: 20px; }
+        .track-control { margin: 10px 0; }
+    </style>
+</head>
+<body>
+    <div id="app" class="container">
+        <!-- 顶部导航 -->
+        <div class="header">
+            <div>老年人出行安全监控后台（V9）</div>
+            <div>设备序列号：{{ deviceSn }}</div>
+        </div>
+        
+        <!-- 中间内容：地图+信息卡片 -->
+        <div class="content">
+            <!-- 左侧实时地图 -->
+            <div class="map-box" id="map"></div>
+            
+            <!-- 右侧信息面板 -->
+            <div class="info-box">
+                <!-- 设备状态卡片 -->
+                <el-card class="card" shadow="hover">
+                    <template #header>设备状态</template>
+                    <div v-if="deviceInfo">
+                        <p>设备型号：{{ deviceInfo.model || '未知' }}</p>
+                        <p>iOS版本：{{ deviceInfo.iosVersion || '未知' }}</p>
+                        <p>在线状态：<el-tag :type="deviceInfo.isOnline ? 'success' : 'danger'">
+                            {{ deviceInfo.isOnline ? '在线' : '离线' }}
+                        </el-tag></p>
+                        <p>最新位置：{{ deviceInfo.lastLocationTime || '无数据' }}</p>
+                    </div>
+                    <div v-else>加载中...</div>
+                </el-card>
+                
+                <!-- 轨迹回放控制 -->
+                <el-card class="card" shadow="hover">
+                    <template #header>轨迹回放</template>
+                    <div class="track-control">
+                        <el-date-picker v-model="trackDate" type="date" placeholder="选择日期"></el-date-picker>
+                        <el-button type="primary" @click="playTrack" style="margin-left: 10px;">播放轨迹</el-button>
+                    </div>
+                </el-card>
+                
+                <!-- 最近支付拦截记录 -->
+                <el-card class="card" shadow="hover">
+                    <template #header>最近支付拦截</template>
+                    <div v-if="lastIntercept">
+                        <p>App名称：{{ lastIntercept.appName }}</p>
+                        <p>支付金额：{{ lastIntercept.amount }} 元</p>
+                        <p>拦截时间：{{ lastIntercept.time }}</p>
+                        <p>处理结果：<el-tag :type="lastIntercept.allowed ? 'success' : 'warning'">
+                            {{ lastIntercept.allowed ? '已允许' : '已拦截' }}
+                        </el-tag></p>
+                    </div>
+                    <div v-else>暂无拦截记录</div>
+                </el-card>
+                
+                <!-- 支付拦截确认弹窗（自动触发） -->
+                <el-dialog v-model="showInterceptModal" title="支付拦截请求" width="30%">
+                    <p>检测到【{{ interceptData.appName }}】支付请求（{{ interceptData.amount }}元）</p>
+                    <template #footer>
+                        <el-button @click="showInterceptModal = false">取消</el-button>
+                        <el-button type="primary" @click="handleIntercept(true)">允许支付</el-button>
+                        <el-button type="danger" @click="handleIntercept(false)">拦截支付</el-button>
+                    </template>
+                </el-dialog>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const { createApp, ref, onMounted } = Vue
+        const { ElCard, ElTag, ElDatePicker, ElButton, ElDialog, ElMessage } = ElementPlus
+
+        createApp({
+            components: { ElCard, ElTag, ElDatePicker, ElButton, ElDialog, ElMessage },
+            setup() {
+                // 1. 基础配置（需替换为你的实际信息）
+                const deviceSn = ref('SN123456789')  // 老年人苹果设备的序列号（自定义，需与设备端一致）
+                const netlifyFunctionUrl = '/.netlify/functions'  // Netlify函数默认路径
+                const amapKey = '你的高德地图密钥'  // 替换为你的高德密钥（免费申请：https://lbs.amap.com/）
+
+                // 2. 状态管理
+                const deviceInfo = ref(null)
+                const lastIntercept = ref(null)
+                const trackDate = ref(new Date())
+                const showInterceptModal = ref(false)
+                const interceptData = ref({})
+                let mapInstance = null  // 高德地图实例
+
+                // 3. 初始化地图
+                const initMap = () => {
+                    if (!amapKey) {
+                        ElMessage.error('请先配置高德地图密钥')
+                        return
+                    }
+                    mapInstance = new AMap.Map('map', {
+                        zoom: 14,  // 初始缩放级别
+                        center: [116.39748, 39.90882]  // 默认北京，后续会更新为设备位置
+                    })
+                }
+
+                // 4. 获取设备实时信息（调用Netlify函数）
+                const getDeviceInfo = async () => {
+                    try {
+                        const res = await fetch(`${netlifyFunctionUrl}/getDeviceInfo?sn=${deviceSn.value}`)
+                        const data = await res.json()
+                        if (data.success) {
+                            deviceInfo.value = data.data
+                            // 更新地图中心到设备当前位置
+                            if (data.data.longitude && data.data.latitude) {
+                                mapInstance.setCenter([data.data.longitude, data.data.latitude])
+                                // 添加位置标记
+                                new AMap.Marker({
+                                    position: [data.data.longitude, data.data.latitude],
+                                    map: mapInstance,
+                                    title: '老年人当前位置'
+                                })
+                            }
+                        }
+                    } catch (e) {
+                        ElMessage.error('获取设备信息失败')
+                    }
+                }
+
+                // 5. 播放轨迹（简化版，实际需调用轨迹接口）
+                const playTrack = () => {
+                    ElMessage.info(`正在播放${trackDate.value.toLocaleDateString()}的轨迹`)
+                    // 实际项目中：调用 /getTrack 函数获取历史位置，用AMap.Polyline绘制轨迹
+                }
+
+                // 6. 监听支付拦截请求（定时查询，模拟实时推送）
+                const listenIntercept = async () => {
+                    setInterval(async () => {
+                        try {
+                            const res = await fetch(`${netlifyFunctionUrl}/checkIntercept?sn=${deviceSn.value}`)
+                            const data = await res.json()
+                            if (data.success && data.data.pending) {
+                                // 有未处理的拦截请求，弹出弹窗
+                                interceptData.value = data.data
+                                showInterceptModal.value = true
+                            }
+                        } catch (e) {
+                            console.log('监听拦截请求失败：', e)
+                        }
+                    }, 5000)  // 每5秒查询一次（可调整频率）
+                }
+
+                // 7. 处理拦截结果（允许/拒绝）
+                const handleIntercept = async (allowed) => {
+                    try {
+                        const res = await fetch(`${netlifyFunctionUrl}/handleIntercept`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                sn: deviceSn.value,
+                                interceptId: interceptData.value.id,
+                                allowed
+                            })
+                        })
+                        const data = await res.json()
+                        if (data.success) {
+                            ElMessage.success(allowed ? '已允许支付' : '已拦截支付')
+                            showInterceptModal.value = false
+                            // 刷新最近拦截记录
+                            getLastIntercept()
+                        }
+                    } catch (e) {
+                        ElMessage.error('处理拦截请求失败')
+                    }
+                }
+
+                // 8. 获取最近拦截记录
+                const getLastIntercept = async () => {
+                    try {
+                        const res = await fetch(`${netlifyFunctionUrl}/getLastIntercept?sn=${deviceSn.value}`)
+                        const data = await res.json()
+                        if (data.success) {
+                            lastIntercept.value = data.data
+                        }
+                    } catch (e) {
+                        console.log('获取拦截记录失败：', e)
+                    }
+                }
+
+                // 9. 页面加载时初始化
+                onMounted(() => {
+                    initMap()
+                    getDeviceInfo()
+                    getLastIntercept()
+                    listenIntercept()
+                    // 每30秒刷新一次设备信息（保持实时性）
+                    setInterval(getDeviceInfo, 30000)
+                })
+
+                return {
+                    deviceSn,
+                    deviceInfo,
+                    lastIntercept,
+                    trackDate,
+                    showInterceptModal,
+                    interceptData,
+                    playTrack,
+                    handleIntercept
+                }
+            }
+        }).mount('#app')
+    </script>
+</body>
+</html>
